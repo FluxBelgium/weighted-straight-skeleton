@@ -1,67 +1,47 @@
 /**
- * Each mesh vertex is represented by x, y and z coordinates.
+ * Each skeleton vertex is represented by x, y and time.
+ * Time is the height of the vertex: an edge of weight w rises w per unit of distance travelled inward.
  */
 type Vertex = [number, number, number];
 /**
- * Each face is represented by an array of vertex indices.
+ * Each polygon is represented by an array of vertex indices.
  */
-type Face = number[];
+type Polygon = number[];
 /**
- * 3D mesh representation result.
+ * Straight skeleton calculation result.
  */
-interface Mesh {
+interface Skeleton {
     vertices: Vertex[];
-    faces: Face[];
+    polygons: Polygon[];
 }
-declare class MeshBuilder {
+declare class SkeletonBuilder {
     private static module;
     /**
      * Initializes the WebAssembly module. Must be called before any other method.
      */
     static init(): Promise<void>;
     /**
-     * Builds a 3D mesh from a GeoJSON polygon using weights for each edge.
+     * Builds a skeleton from a GeoJSON polygon.
+     * @see buildFromPolygon
+     */
+    static buildFromGeoJSONPolygon(polygon: GeoJSON.Polygon, weights?: number[][]): Skeleton | null;
+    /**
+     * Builds a skeleton from a polygon represented as an array of rings.
      * The polygon must have at least one ring. The first ring is always the outer ring, and the rest are inner rings.
      * Outer rings must be counter-clockwise oriented and inner rings must be clockwise oriented.
      * All rings must be weakly simple.
      * Each ring must have a duplicate of the first vertex at the end.
-     * @param polygon The GeoJSON polygon.
-     * @param weights The weights for each edge.
-     * @param height The maximum height of the extrusion.
-     */
-    static buildFromGeoJSONPolygonWithWeights(polygon: GeoJSON.Polygon, weights: number[][], height?: number): Mesh;
-    /**
-     * Builds a 3D mesh from a polygon represented as an array of rings using weights for each edge.
      * @param coordinates The polygon represented as an array of rings.
-     * @param weights The weights for each edge.
-     * @param height The maximum height of the extrusion.
+     * @param weights One row per ring, one weight per edge: `weights[r][i]` is the edge from vertex `i` to vertex `i + 1`
+     * of ring `r`. A weight is the slope of its face (tan of its pitch). Omitted, every weight is 1, which gives the
+     * unweighted straight skeleton.
      */
-    static buildFromPolygonWithWeights(coordinates: number[][][], weights: number[][], height?: number): Mesh;
-    /**
-     * Builds a 3D mesh from a GeoJSON polygon using angles for each edge.
-     * @param polygon The GeoJSON polygon.
-     * @param angles The angles for each edge (in degrees).
-     * @param height The maximum height of the extrusion.
-     */
-    static buildFromGeoJSONPolygonWithAngles(polygon: GeoJSON.Polygon, angles: number[][], height?: number): Mesh;
-    /**
-     * Builds a 3D mesh from a polygon represented as an array of rings using angles for each edge.
-     * @param coordinates The polygon represented as an array of rings.
-     * @param angles The angles for each edge (in degrees).
-     * @param height The maximum height of the extrusion.
-     */
-    static buildFromPolygonWithAngles(coordinates: number[][][], angles: number[][], height?: number): Mesh;
-    /**
-     * Parse the result buffer from WASM into a mesh structure
-     */
-    private static parseMeshResult;
-    /**
-     * Validate that weights/angles arrays match polygon structure
-     */
+    static buildFromPolygon(coordinates: number[][][], weights?: number[][]): Skeleton | null;
+    private static parseSkeleton;
     private static validateWeights;
     private static checkModule;
     private static serializeInput;
 }
 
-export { MeshBuilder };
-export type { Face, Mesh, Vertex };
+export { SkeletonBuilder };
+export type { Polygon, Skeleton, Vertex };

@@ -8,20 +8,17 @@
 #include <emscripten/bind.h>
 #endif
 
-#include <iostream>
+#include <cassert>
+#include <cstdint>
+#include <tuple>
+#include <unordered_map>
 #include <vector>
 #include <CGAL/Uncertain.h>
 #include <CGAL/enum.h>
 #include <CGAL/Exact_predicates_inexact_constructions_kernel.h>
 #include <CGAL/Polygon_with_holes_2.h>
 #include <CGAL/create_weighted_straight_skeleton_from_polygon_with_holes_2.h>
-#include <CGAL/create_straight_skeleton_from_polygon_with_holes_2.h>
-#include <CGAL/Straight_skeleton_2/IO/print.h>
-#include <CGAL/Surface_mesh.h>
-#include <CGAL/extrude_skeleton.h>
 #include <boost/shared_ptr.hpp>
-#include <cassert>
-#include <cmath>
 
 // Override make_certain to fix errors. Not sure why Uncertain doesn't work properly in Wasm environment.
 template <>
@@ -38,92 +35,15 @@ CGAL::Sign CGAL::Uncertain<CGAL::Sign>::make_certain() const
 
 typedef CGAL::Exact_predicates_inexact_constructions_kernel K;
 typedef K::Point_2 Point_2;
-typedef K::Point_3 Point_3;
-typedef K::FT FT;  // This is likely a double in most implementations
 typedef CGAL::Polygon_2<K> Polygon_2;
 typedef CGAL::Polygon_with_holes_2<K> Polygon_with_holes;
 typedef CGAL::Straight_skeleton_2<K> Ss;
 typedef boost::shared_ptr<Ss> SsPtr;
-typedef CGAL::Surface_mesh<Point_3> Mesh;
-typedef CGAL::Exact_predicates_inexact_constructions_kernel CGAL_KERNEL;
 
-// Serializes a mesh into a format that can be sent to the JS side.
-// Format:
-// 1. Number of vertices (uint32_t)
-// 2. Vertices (x,y,z) as triples of floats
-// 3. Number of faces (uint32_t)
-// 4. For each face: number of vertices (uint32_t) followed by vertex indices (uint32_t)
-void* serialize_mesh(const Mesh& mesh)
-{
-    if (mesh.num_vertices() == 0)
-    {
-        return nullptr;
-    }
-
-    // Count total size needed
-    size_t num_vertices = mesh.num_vertices();
-    size_t num_faces = mesh.num_faces();
-    size_t total_face_vertices = 0;
-    
-    for (Mesh::Face_index face_index : mesh.faces())
-    {
-        for (Mesh::Vertex_index v : CGAL::vertices_around_face(mesh.halfedge(face_index), mesh))
-        {
-            total_face_vertices++;
-        }
-    }
-
-    // Calculate total buffer size (in uint32_t units)
-    size_t total_size = 1 + (num_vertices * 3) + 1 + num_faces + total_face_vertices;
-    
-    // Allocate buffer
-    uint32_t* data = (uint32_t*)malloc(total_size * sizeof(uint32_t));
-    float* data_float = (float*)data;
-    size_t index = 0;
-
-    // Store vertex count
-    data[index++] = num_vertices;
-    
-    // Store vertices
-    std::vector<Mesh::Vertex_index> vertex_indices;
-    for (Mesh::Vertex_index v : mesh.vertices())
-    {
-        vertex_indices.push_back(v);
-        Point_3 p = mesh.point(v);
-        data_float[index++] = static_cast<float>(CGAL::to_double(p.x()));
-        data_float[index++] = static_cast<float>(CGAL::to_double(p.y()));
-        data_float[index++] = static_cast<float>(CGAL::to_double(p.z()));
-    }
-    
-    // Store face count
-    data[index++] = num_faces;
-    
-    // Store faces
-    for (Mesh::Face_index face_index : mesh.faces())
-    {
-        // Count vertices in this face
-        size_t face_vertex_count = 0;
-        for (Mesh::Vertex_index v : CGAL::vertices_around_face(mesh.halfedge(face_index), mesh))
-        {
-            face_vertex_count++;
-        }
-        
-        // Store vertex count for this face
-        data[index++] = face_vertex_count;
-        
-        // Store vertex indices for this face
-        for (Mesh::Vertex_index v : CGAL::vertices_around_face(mesh.halfedge(face_index), mesh))
-        {
-            // Find the index of the vertex in our vertex_indices array
-            auto it = std::find(vertex_indices.begin(), vertex_indices.end(), v);
-            data[index++] = std::distance(vertex_indices.begin(), it);
-        }
-    }
-    
-    return data;
-}
-
-// Decodes rings from data and generates a polygon with holes
+// Decodes rings from data and generates a polygon with holes.
+// Data contains a list of rings, each ring is represented by a number of points (uint32_t), followed by the points
+// themselves (each point is represented by 2 floats: x, y).
+// The last value is 0.
 Polygon_with_holes decode_polygon(void* data)
 {
     uint32_t* data_uint32 = (uint32_t*)data;
@@ -174,75 +94,110 @@ Polygon_with_holes decode_polygon(void* data)
     return poly;
 }
 
-// Generate a 3D mesh from a polygon with holes, using either angles or weights
-Mesh generate_extruded_mesh(const Polygon_with_holes& pwh, 
-                          const std::vector<std::vector<double>>& values,
-                          bool use_angles,
-                          double height)
+// Decodes the weights: rowCount rows, row i holding rowSizesPtr[i] floats, one per edge of ring i.
+// CGAL gives weight k to the edge that ends at vertex k; the JS wrapper already orders them that way.
+std::vector<std::vector<double>> decode_weights(const float* weightsPtr, const unsigned int* rowSizesPtr, unsigned int rowCount)
 {
-    Mesh mesh;
-    
-    if (use_angles)
-        CGAL::extrude_skeleton(pwh, mesh, CGAL::parameters::angles(values).maximum_height(height));
-    else
-        CGAL::extrude_skeleton(pwh, mesh, CGAL::parameters::weights(values).maximum_height(height));
-        
-    return mesh;
+    std::vector<std::vector<double>> weights;
+    weights.reserve(rowCount);
+
+    unsigned int offset = 0;
+    for (unsigned int i = 0; i < rowCount; ++i)
+    {
+        const unsigned int rowSize = rowSizesPtr[i];
+        weights.emplace_back(weightsPtr + offset, weightsPtr + offset + rowSize);
+        offset += rowSize;
+    }
+
+    return weights;
+}
+
+// Serializes a skeleton into a format that can be sent to the JS side.
+// The first part of the data describes the vertices:
+// The first value (uint32_t) specifies the number of vertices.
+// After that, each vertex is represented by 3 floats: x, y, time.
+// Then, the second part describes the faces:
+// Each face is represented by a uint32_t specifying the number of vertices in the face, followed by the indices
+// of its vertices (also uint32_t).
+// The last value is 0.
+void* serialize_skeleton(SsPtr iss)
+{
+    if (iss == nullptr)
+    {
+        return nullptr;
+    }
+
+    std::unordered_map<Ss::Vertex_const_handle, uint32_t> vertex_map;
+    std::vector<std::tuple<float, float, float>> vertices;
+
+    for (auto vertex = iss->vertices_begin(); vertex != iss->vertices_end(); ++vertex)
+    {
+        const Point_2& point = vertex->point();
+
+        vertices.emplace_back(point.x(), point.y(), vertex->time());
+        vertex_map[vertex] = vertices.size() - 1;
+    }
+
+    std::vector<std::vector<uint32_t>> faces;
+    size_t total_vertices = 0;
+
+    for (auto face = iss->faces_begin(); face != iss->faces_end(); ++face)
+    {
+        std::vector<uint32_t> face_polygon;
+
+        for (auto h = face->halfedge();;)
+        {
+            face_polygon.push_back(vertex_map[h->vertex()]);
+            ++total_vertices;
+
+            h = h->next();
+
+            if (h == face->halfedge())
+            {
+                break;
+            }
+        }
+
+        faces.push_back(std::move(face_polygon));
+    }
+
+    const size_t total_size = 1 + vertices.size() * 3 + faces.size() + total_vertices + 1;
+    uint32_t* data = (uint32_t*)malloc(total_size * sizeof(uint32_t));
+    float* data_float = (float*)data;
+    size_t i = 0;
+
+    data[i++] = vertices.size();
+
+    for (const auto& vertex : vertices)
+    {
+        data_float[i++] = std::get<0>(vertex);
+        data_float[i++] = std::get<1>(vertex);
+        data_float[i++] = std::get<2>(vertex);
+    }
+
+    for (const auto& face : faces)
+    {
+        data[i++] = face.size();
+
+        for (const uint32_t vertex_index : face)
+        {
+            data[i++] = vertex_index;
+        }
+    }
+
+    data[i++] = 0;
+
+    return data;
 }
 
 extern "C"
 {
     EMSCRIPTEN_KEEPALIVE
-    void* create_weighted_straight_skeleton(void* data, float* weightsPtr, unsigned int* rowSizesPtr, unsigned int rowCount, float height)
+    void* create_weighted_straight_skeleton(void* data, float* weightsPtr, unsigned int* rowSizesPtr, unsigned int rowCount)
     {
-        std::vector<std::vector<double>> polygonWeights;
+        const Polygon_with_holes pwh = decode_polygon(data);
+        const std::vector<std::vector<double>> weights = decode_weights(weightsPtr, rowSizesPtr, rowCount);
 
-        unsigned int offset = 0;
-        for (unsigned int i = 0; i < rowCount; ++i)
-        {
-            unsigned int rowSize = rowSizesPtr[i];
-            
-            // Convert float weights to double
-            std::vector<double> row;
-            row.reserve(rowSize);
-            for (unsigned int j = 0; j < rowSize; ++j) {
-                row.push_back(static_cast<double>(weightsPtr[offset + j]));
-            }
-            
-            polygonWeights.push_back(std::move(row));
-            offset += rowSize;
-        }
-
-        Polygon_with_holes pwh = decode_polygon(data);
-        Mesh mesh = generate_extruded_mesh(pwh, polygonWeights, false, static_cast<double>(height));
-
-        return serialize_mesh(mesh);
-    }
-    
-    EMSCRIPTEN_KEEPALIVE
-    void* create_angle_straight_skeleton(void* data, float* anglesPtr, unsigned int* rowSizesPtr, unsigned int rowCount, float height)
-    {
-        std::vector<std::vector<double>> polygonAngles;
-
-        unsigned int offset = 0;
-        for (unsigned int i = 0; i < rowCount; ++i)
-        {
-            unsigned int rowSize = rowSizesPtr[i];
-            
-            // Convert float angles to double
-            std::vector<double> row;
-            row.reserve(rowSize);
-            for (unsigned int j = 0; j < rowSize; ++j) {
-                row.push_back(static_cast<double>(anglesPtr[offset + j]));
-            }
-            
-            polygonAngles.push_back(std::move(row));
-            offset += rowSize;
-        }
-
-        Polygon_with_holes pwh = decode_polygon(data);
-        Mesh mesh = generate_extruded_mesh(pwh, polygonAngles, true, static_cast<double>(height));
-
-        return serialize_mesh(mesh);
+        return serialize_skeleton(CGAL::create_interior_weighted_straight_skeleton_2(pwh, weights, K()));
     }
 }

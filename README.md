@@ -11,7 +11,26 @@ You can use this library to generate weighted straight skeletons of polygons wit
 
 ## Usage
 
-This library supports both arrays of points (`SkeletonBuilder.buildFromPolygon`) and [GeoJSON polygons](https://datatracker.ietf.org/doc/html/rfc7946#autoid-15) (`SkeletonBuilder.buildFromGeoJSON`).
+```typescript
+import { SkeletonBuilder } from 'weighted-straight-skeleton';
+
+await SkeletonBuilder.init(); // once
+
+// Outer ring counter-clockwise, holes clockwise, each ring closed (first vertex repeated at the end).
+const ring = [[0, 0], [20, 0], [20, 20], [14, 20], [14, 10], [0, 10], [0, 0]];
+
+// One weight per edge: weights[r][i] is the edge from vertex i to vertex i + 1 of ring r.
+// A weight is the slope of its face (tan of its pitch). Omit weights for the plain straight skeleton.
+const skeleton = SkeletonBuilder.buildFromPolygon([ring], [[1, 5 / 3, 1, 5 / 3, 1, 1]]);
+
+if (skeleton !== null) {
+	skeleton.vertices; // [x, y, time][]: time is the vertex height
+	skeleton.polygons; // number[][]: one face per input edge, as vertex indices
+}
+```
+
+The result has the same shape as [`straight-skeleton`](https://github.com/StrandedKitty/straight-skeleton)'s, and with
+every weight at 1 it is the same skeleton.
 
 ### Input requirements
 
@@ -20,113 +39,7 @@ This library supports both arrays of points (`SkeletonBuilder.buildFromPolygon`)
 - Outer rings must be counter-clockwise oriented and inner rings must be clockwise oriented.
 - All rings must be weakly simple.
 - Each ring must have a duplicate of the first vertex at the end.
-- If weights or angles are provided, the number of weights or angles must match the number of vertices in the polygon.
-
-### Example
-
-add to your package.json
-```json
-	"weighted-straight-skeleton": "github:pcace/weighted-straight-skeleton#main"
-``` 
-then run `pnpm install`
-
-#### Using Weights
-
-```typescript
-import { SkeletonBuilder, Skeleton } from 'weighted-straight-skeleton'
-
-// Contains two rings: outer and inner.
-const polygon = [
-	[
-		[-1, -1],
-		[0, -12],
-		[1, -1],
-		[12, 0],
-		[1, 1],
-		[0, 12],
-		[-1, 1],
-		[-12, 0],
-		[-1, -1]
-	], [
-		[-1, 0],
-		[0, 1],
-		[1, 0],
-		[0, -1],
-		[-1, 0]
-	]
-];
-
-// optionally send weights for each polygon vertex
-const weights = [
-	[1.5, 1.0, 1.5, 1.8, 1.5, 1.8, 1.5, 1.8, 1.5],
-	[1.5, 1.8, 1.5, 1.5, 1.5]
-];
-
-// Initialize the Wasm module by calling init() once.
-SkeletonBuilder.init().then(() => {
-	const result = SkeletonBuilder.buildFromPolygonWithWeights(polygon, weights);
-	
-	// Check if the skeleton was successfully constructed
-	if (result !== null) {
-		for (const vertex of result.vertices) {
-			// Do something with vertices
-		}
-
-		for (const polygon of result.polygons) {
-			// Do something with polygons
-		}
-	}
-});
-```
-
-#### Using Angles
-
-```typescript
-import { SkeletonBuilder, Skeleton } from 'weighted-straight-skeleton'
-
-// Contains two rings: outer and inner.
-const polygon = [
-	[
-		[-1, -1],
-		[0, -12],
-		[1, -1],
-		[12, 0],
-		[1, 1],
-		[0, 12],
-		[-1, 1],
-		[-12, 0],
-		[-1, -1]
-	], [
-		[-1, 0],
-		[0, 1],
-		[1, 0],
-		[0, -1],
-		[-1, 0]
-	]
-];
-
-// optionally send angles for each polygon vertex
-const angles = [
-	[45, 90, 45, 60, 45, 60, 45, 60, 45],
-	[45, 60, 45, 45, 45]
-];
-
-// Initialize the Wasm module by calling init() once.
-SkeletonBuilder.init().then(() => {
-	const result = SkeletonBuilder.buildFromPolygonWithAngles(polygon, angles);
-	
-	// Check if the skeleton was successfully constructed
-	if (result !== null) {
-		for (const vertex of result.vertices) {
-			// Do something with vertices
-		}
-
-		for (const polygon of result.polygons) {
-			// Do something with polygons
-		}
-	}
-});
-```
+- Weights, when given, must have one row per ring and one value per edge, all greater than 0.
 
 ## Development
 

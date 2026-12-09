@@ -15,7 +15,7 @@
 	"license": "MIT",
 	"repository": {
 		"type": "git",
-		"url": "https://github.com/pcace/weighted-straight-skeleton"
+		"url": "https://github.com/FluxBelgium/weighted-straight-skeleton"
 	},
 	"scripts": {
 		"build": "rollup -c rollup.config.mjs",
