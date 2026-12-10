@@ -1,6 +1,6 @@
 {
 	"name": "weighted-straight-skeleton",
-	"version": "1.0.0",
+	"version": "1.0.1",
 	"description": "Weighted straight skeleton algorithm",
 	"main": "dist/index.node.js",
 	"browser": "dist/index.js",
@@ -19,7 +19,7 @@
 	},
 	"scripts": {
 		"build": "rollup -c rollup.config.mjs",
-		"embuild" : "cd src/core/build/ && emcmake cmake .. && emmake make && cd ../../../",
+		"embuild": "cd src/core/build/ && emcmake cmake .. && emmake make && cd ../../../",
 		"dev": "rollup -c rollup.config.mjs -w",
 		"test": "node --test test/*.test.mjs"
 	},
