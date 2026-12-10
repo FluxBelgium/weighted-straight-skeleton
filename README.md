@@ -30,7 +30,43 @@ if (skeleton !== null) {
 ```
 
 The result has the same shape as [`straight-skeleton`](https://github.com/StrandedKitty/straight-skeleton)'s, and with
-every weight at 1 it is the same skeleton.
+every weight at 1 it is the same skeleton. `buildFromPolygon` returns null where CGAL cannot build the skeleton, including
+where it throws.
+
+### Every ridge at one height
+
+```typescript
+const result = SkeletonBuilder.buildWithEqualRidges(ring, { weld: 1e-2, epsilon: 1e-4 }); // options optional
+
+if (result !== null) {
+	result.skeleton; // welded, every ridge exactly at result.height, polygons[i] the face of edge i
+	result.weights; // the slope of each edge's face, as buildFromPolygon takes them
+	result.slopeRatio; // the steepest weight over the gentlest
+}
+```
+
+On a plain straight skeleton a narrow wing's ridge stands lower than a wide one's. `buildWithEqualRidges` reweights the
+faces until every ridge stands at one height:
+
+- Opposite faces of a standalone wing keep one slope, and so do the faces around a pyramid's apex.
+- A wall running along two parallel wings of different widths holds one plane while each opposite wall adjusts to meet
+  it.
+- A hip end takes the steeper of its two neighbours.
+- A rectilinear L is solved in closed form: the narrower wing is steepened to the wider one's height.
+- Otherwise three target heights are tried (the lowest ridge, the geometric mean, the highest ridge), and the solution
+  with the smallest `slopeRatio` wins; a later one must beat an earlier one by more than 0.1 %.
+
+It takes one counter-clockwise closed ring, without holes, and returns null where the ring is clockwise, CGAL cannot
+build it, or no weighting levels its ridges. The common case of the last: an L whose second wing is wider than long, its
+outer wall carrying both ridges, which then share its one slope. `SkeletonBuilder.weld(skeleton, tolerance)` gives the
+plain skeleton the same welding, to fall back on.
+
+The options are in the ring's units: `weld`, the distance under which two skeleton vertices are one point, and
+`epsilon`, the height under which a vertex stands on the eaves. Both default to fractions of the ring's scale (its
+largest coordinate or its extent). Coordinates cross into the Wasm module as float32, so keep rings near the origin.
+
+The solver calls CGAL up to a few dozen times per ring. CGAL can loop forever on some weightings, rarely, and nothing
+here times it out: run it in a worker where that matters.
 
 ### Input requirements
 
@@ -54,6 +90,7 @@ Note: Tested with emscripten version 3.1.16
    4. `emcmake cmake ..` to generate the build files.
    5. `emmake make` to build the Wasm module. Rerun this whenever your .cpp files change.
 4. Run `pnpm run build` to build the library or `pnpm run dev` to start a development server that watches for changes.
+5. Run `pnpm test` to test the built library (`dist/index.node.js`).
 
 ## References
 

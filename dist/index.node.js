@@ -47,6 +47,462 @@ var Module=typeof Module!="undefined"?Module:{};var readyPromiseResolve,readyPro
 );
 })();
 
+/**
+ * The scale CGAL's noise grows with: coordinates cross the WebAssembly boundary as float32, whose precision is relative
+ * to the largest of them, and its constructions err relative to the shape's extent.
+ */
+function scaleOf(points) {
+    let [minX, minY, maxX, maxY] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const [x, y] of points) {
+        minX = Math.min(minX, x);
+        minY = Math.min(minY, y);
+        maxX = Math.max(maxX, x);
+        maxY = Math.max(maxY, y);
+    }
+    const extent = Math.max(maxX - minX, maxY - minY);
+    const largest = Math.max(Math.abs(minX), Math.abs(minY), Math.abs(maxX), Math.abs(maxY));
+    const scale = Math.max(extent, largest);
+    return scale > 0 && isFinite(scale) ? scale : 1;
+}
+/** The default weld tolerance, relative to the scale. */
+const WELD_PER_SCALE = 1e-5;
+/**
+ * Merges the vertices closer than `tolerance`, which CGAL can return twice at one point, drops the polygon edges that
+ * leaves empty, and the vertices no polygon uses. Merged vertices keep the lowest index, so input vertices keep theirs.
+ */
+function weldSkeleton({ vertices, polygons }, tolerance) {
+    const parent = vertices.map((_, index) => index);
+    const find = (i) => {
+        while (parent[i] !== i)
+            i = parent[i] = parent[parent[i]];
+        return i;
+    };
+    vertices.forEach((a, i) => {
+        for (let j = i + 1; j < vertices.length; j++) {
+            const b = vertices[j];
+            if (Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) < tolerance) {
+                const [ri, rj] = [find(i), find(j)];
+                parent[Math.max(ri, rj)] = Math.min(ri, rj);
+            }
+        }
+    });
+    const welded = polygons.map((polygon) => polygon.map(find).filter((index, i, all) => index !== all[(i + 1) % all.length]));
+    const used = new Set();
+    welded.forEach((polygon) => polygon.forEach((index) => used.add(index)));
+    const kept = new Map();
+    const compacted = [];
+    vertices.forEach((vertex, index) => {
+        if (!used.has(index))
+            return;
+        kept.set(index, compacted.length);
+        compacted.push(vertex);
+    });
+    return { vertices: compacted, polygons: welded.map((polygon) => polygon.map((index) => kept.get(index))) };
+}
+
+const MAX_ROUNDS = 25;
+/** Ridges this close, relative to their height, count as level during iteration. */
+const LEVEL_TOLERANCE = 1e-4;
+/** Weights this close count as one. */
+const WEIGHT_TOLERANCE = 1e-4;
+/** Sine of the angle under which a face outline turning back counts as folding onto itself, and two walls as parallel. */
+const FOLD_TOLERANCE = 1e-2;
+/** How much gentler, relatively, a later strategy must be to win: solutions only level to `LEVEL_TOLERANCE`. */
+const RATIO_TOLERANCE = 1e-3;
+/** CGAL gives up or folds a face under float32 quantization where events coincide; a small relative nudge clears it. */
+const NUDGES = [1, 1 + 1e-5, 1 - 1e-5, 1 + 5e-5, 1 - 5e-5];
+/** The default epsilon, relative to the scale. */
+const EPSILON_PER_SCALE = 1e-7;
+const STRATEGIES = [
+    { target: (low) => low, shared: 'hold' },
+    { target: (low, high) => Math.sqrt(low * high), shared: 'hold' },
+    { target: (_, high) => high, shared: 'follow' },
+];
+/**
+ * The skeleton of a counter-clockwise closed ring with every ridge at one height, reweighting its faces: a face's weight
+ * is its slope, so steepening or flattening a wing moves its ridge. Opposite faces of a standalone wing keep one slope;
+ * a wall running along two parallel wings of different widths holds one plane while each opposite wall adjusts to meet
+ * it level. Null where the ring is not counter-clockwise, CGAL cannot build it, or no weighting levels its ridges.
+ */
+function equalRidges(build, ring, options = {}) {
+    var _a, _b;
+    if (ring.length < 4)
+        return null;
+    const scale = scaleOf(ring);
+    const weld = (_a = options.weld) !== null && _a !== void 0 ? _a : scale * WELD_PER_SCALE;
+    const epsilon = (_b = options.epsilon) !== null && _b !== void 0 ? _b : scale * EPSILON_PER_SCALE;
+    const [first, last] = [ring[0], ring[ring.length - 1]];
+    if (Math.hypot(last[0] - first[0], last[1] - first[1]) > weld) {
+        throw new Error('The ring must be closed: its last vertex repeats its first.');
+    }
+    if (signedArea(ring) <= 0)
+        return null;
+    return new Leveler(build, ring, weld, epsilon).solve();
+}
+class Leveler {
+    constructor(buildRing, ring, weld, epsilon) {
+        this.buildRing = buildRing;
+        this.ring = ring;
+        this.weld = weld;
+        this.epsilon = epsilon;
+        this.cache = new Map();
+        this.minRidgeLength = weld * 5;
+    }
+    solve() {
+        var _a;
+        const ones = new Array(this.ring.length - 1).fill(1);
+        const plain = this.build(ones);
+        const heights = plain ? flatten(plain.faces.map((face) => face.tops)) : [];
+        if (!plain || !heights.length)
+            return null;
+        if (spread(heights) <= this.epsilon) {
+            return { skeleton: plain.skeleton, weights: ones, height: Math.max(...heights), slopeRatio: 1 };
+        }
+        const [low, high] = [Math.min(...heights), Math.max(...heights)];
+        return ((_a = this.rectilinearL()) !== null && _a !== void 0 ? _a : gentlest(STRATEGIES.map(({ target, shared }) => this.steer(plain.faces, target(low, high), shared))));
+    }
+    /**
+     * A rectilinear L, two perpendicular symmetric ridges meeting at the inner corner: the narrower wing steepened to the
+     * wider one's height. A wing too short to keep a ridge past the corner gives its hip end the other wing's slope, which
+     * keeps the slope ratio at `wMax / wMin` (and the hip vanishes on a gable roof). The unweighted skeleton's topology
+     * flips or collapses to an apex on such wings, so this does not go through `steer`.
+     */
+    rectilinearL() {
+        const ring = this.ring;
+        if (ring.length !== 7)
+            return null;
+        const edges = ring.slice(0, 6).map(([x, y], i) => {
+            const [nextX, nextY] = ring[i + 1];
+            return { dx: nextX - x, dy: nextY - y, length: Math.hypot(nextX - x, nextY - y) };
+        });
+        let reflex = -1;
+        for (const [i, { dx, dy, length }] of edges.entries()) {
+            const before = edges[(i + 5) % 6];
+            if (length < this.epsilon || before.length < this.epsilon)
+                return null;
+            if (Math.abs(before.dx * dx + before.dy * dy) > FOLD_TOLERANCE * before.length * length)
+                return null;
+            if (before.dx * dy - before.dy * dx < 0) {
+                if (reflex !== -1)
+                    return null;
+                reflex = i;
+            }
+        }
+        if (reflex === -1)
+            return null;
+        // From the inner corner on: the inner wall of wing 2, its end, its outer wall, then wing 1's outer wall, end, inner wall.
+        const length = (offset) => edges[(reflex + offset) % 6].length;
+        const [w2, l2, l1, w1] = [length(1), length(2), length(3), length(4)];
+        const wMax = Math.max(w1, w2);
+        const [s1, s2] = [wMax / w1, wMax / w2];
+        const halfSum = (w1 + w2) / 2;
+        const end1 = l1 - halfSum > this.minRidgeLength ? s1 : s2;
+        const end2 = l2 - halfSum > this.minRidgeLength ? s2 : s1;
+        const byOffset = [s2, end2, s2, s1, end1, s1];
+        const weights = edges.map((_, i) => byOffset[(i - reflex + 6) % 6]);
+        return this.leveledAt(weights, wMax / 2);
+    }
+    /** The skeleton under these weights, when its ridges come out level at `height`. */
+    leveledAt(weights, height) {
+        const built = weights.every((weight) => weight > 0) ? this.build(weights) : null;
+        const tops = built ? flatten(built.faces.map((face) => face.tops)) : [];
+        if (!built || !tops.length || spread(tops) > Math.max(LEVEL_TOLERANCE * height, this.weld))
+            return null;
+        return this.snapped(built.skeleton, weights, height);
+    }
+    /**
+     * Moves each group's weight until its ridge stands at `target`, re-solving the skeleton every round. A hip end, which
+     * has no ridge to bring to height, takes the steeper of its two neighbours so an asymmetric ridge end never eats its
+     * own ridge (on a symmetric wing both neighbours share one slope).
+     */
+    steer(plainFaces, target, shared) {
+        let faces = plainFaces;
+        let weights = faces.map(() => 1);
+        let previous;
+        for (let round = 0; round < MAX_ROUNDS; round++) {
+            const groupTops = topsByGroup(faces);
+            const heights = faces.map((face) => { var _a; return steeringHeight((_a = groupTops.get(face.group)) !== null && _a !== void 0 ? _a : [], face.shared, shared); });
+            const steered = weights.map((weight, i) => {
+                const height = heights[i];
+                return height === undefined
+                    ? weight
+                    : this.nextWeight(weight, height, target, previous === null || previous === void 0 ? void 0 : previous.weights[i], previous === null || previous === void 0 ? void 0 : previous.heights[i]);
+            });
+            const grouped = shareWithinGroups(faces, steered);
+            const next = grouped.map((weight, i) => faces[i].tops.length ? weight : Math.max(neighbour(grouped, i, -1), neighbour(grouped, i, 1)));
+            if (next.some((weight) => !(weight > 0)))
+                return null;
+            previous = { weights, heights };
+            weights = next;
+            const built = this.build(weights);
+            if (!built)
+                return null;
+            faces = built.faces;
+            const tops = flatten(faces.map((face) => face.tops));
+            if (tops.length && isLevel(tops) && isSymmetric(faces, weights)) {
+                // The exact `target` where the skeleton landed on it; the measured mean where a nudge shifted every ridge.
+                const mean = tops.reduce((sum, height) => sum + height, 0) / tops.length;
+                return this.snapped(built.skeleton, weights, Math.abs(mean - target) <= LEVEL_TOLERANCE * target ? target : mean);
+            }
+        }
+        return null;
+    }
+    /**
+     * The weight that brings a face's ridge to `target`: a secant step in reciprocal space `(1/w, 1/h)`, which is exact in
+     * one step for both symmetric ridges (`h = w*D/2`) and asymmetric ridges (`1/h = (1/w0 + 1/w)/D`), falling back to a
+     * proportional step on the first round or wherever the two rounds give no usable slope.
+     */
+    nextWeight(weight, height, target, weightBefore, heightBefore) {
+        const proportional = (weight * target) / height;
+        if (weightBefore === undefined ||
+            heightBefore === undefined ||
+            Math.abs(height - heightBefore) < this.epsilon ||
+            Math.abs(weight - weightBefore) < WEIGHT_TOLERANCE) {
+            return proportional;
+        }
+        const slope = (1 / height - 1 / heightBefore) / (1 / weight - 1 / weightBefore);
+        const reciprocal = 1 / weight + (1 / target - 1 / height) / slope;
+        return slope > 0 && reciprocal > 0 ? 1 / reciprocal : proportional;
+    }
+    /** Builds the skeleton under some weights, nudged until CGAL gives a valid one; a weighting is never built twice. */
+    build(weights) {
+        for (const nudge of NUDGES) {
+            const built = this.attempt(nudged(weights, nudge));
+            if (built)
+                return built;
+        }
+        return null;
+    }
+    attempt(weights) {
+        const key = weights.join();
+        if (!this.cache.has(key)) {
+            const raw = this.buildRing(this.ring, weights);
+            const skeleton = raw && weldSkeleton(raw, this.weld);
+            const faces = skeleton && this.facesOf(skeleton);
+            this.cache.set(key, skeleton && faces ? { skeleton, faces } : null);
+        }
+        return this.cache.get(key);
+    }
+    /**
+     * The leveled skeleton with its top vertices exactly at `height`, each moved onto the least-squares meeting point of
+     * its faces' contour lines at that height (`n · (p - a) = height / w`). Clears CGAL's float32 noise and any nudge.
+     */
+    snapped(skeleton, weights, height) {
+        const lines = weights.map((weight, i) => {
+            const [ax, ay] = this.ring[i];
+            const [bx, by] = this.ring[i + 1];
+            const length = Math.hypot(bx - ax, by - ay) || 1;
+            // The inward normal of a counter-clockwise ring's edge points left.
+            const [nx, ny] = [(ay - by) / length, (bx - ax) / length];
+            return { nx, ny, offset: nx * ax + ny * ay + height / weight };
+        });
+        const facesAt = skeleton.vertices.map(() => []);
+        skeleton.polygons.forEach((polygon, face) => polygon.forEach((index) => facesAt[index].push(face)));
+        const band = Math.max(this.weld * 10, LEVEL_TOLERANCE * height * 2);
+        const vertices = skeleton.vertices.map((vertex, index) => {
+            const [x, y, z] = vertex;
+            if (z < this.epsilon || Math.abs(z - height) > band)
+                return vertex;
+            let [a00, a01, a11, b0, b1] = [0, 0, 0, 0, 0];
+            const faces = facesAt[index];
+            for (const face of faces) {
+                const { nx, ny, offset } = lines[face];
+                a00 += nx * nx;
+                a01 += nx * ny;
+                a11 += ny * ny;
+                b0 += nx * offset;
+                b1 += ny * offset;
+            }
+            const det = a00 * a11 - a01 * a01;
+            const [sx, sy] = [(a11 * b0 - a01 * b1) / det, (a00 * b1 - a01 * b0) / det];
+            const fits = faces.length >= 2 && Math.abs(det) >= 1e-6 && Math.hypot(sx - x, sy - y) <= band;
+            return fits ? [sx, sy, height] : [x, y, height];
+        });
+        const result = { vertices, polygons: skeleton.polygons };
+        if (!this.facesOf(result))
+            return null;
+        return { skeleton: result, weights: [...weights], height, slopeRatio: Math.max(...weights) / Math.min(...weights) };
+    }
+    /** Per ring edge, its face; null when a face is missing, degenerate, or folds back on itself. */
+    facesOf({ vertices, polygons }) {
+        if (polygons.length !== this.ring.length - 1)
+            return null;
+        const apexes = this.apexesOf(vertices, polygons);
+        const apexFaces = new Map();
+        const ridgeFace = new Map();
+        const ridgePairs = [];
+        const tops = [];
+        for (const [face, polygon] of polygons.entries()) {
+            const eave = polygon.filter((index) => vertices[index][2] < this.epsilon);
+            if (polygon.length < 3 || eave.length !== 2 || this.foldsBack(polygon, vertices))
+                return null;
+            const faceTops = [];
+            polygon.forEach((index, i) => {
+                var _a;
+                const next = polygon[(i + 1) % polygon.length];
+                const [from, to] = [vertices[index], vertices[next]];
+                const isRidge = this.isRidgeEdge(from, to);
+                if (apexes.has(index))
+                    apexFaces.set(index, [...((_a = apexFaces.get(index)) !== null && _a !== void 0 ? _a : []), face]);
+                if (apexes.has(index) || isRidge)
+                    faceTops.push(from[2]);
+                if (!isRidge)
+                    return;
+                const key = Math.min(index, next) * vertices.length + Math.max(index, next);
+                const other = ridgeFace.get(key);
+                if (other === undefined)
+                    ridgeFace.set(key, face);
+                else if (other !== face && areOpposite(this.ring, other, face))
+                    ridgePairs.push([other, face]);
+            });
+            tops.push(faceTops);
+        }
+        // A face meeting more than one opposite wall across ridges carries two parallel wings of potentially different
+        // widths, so it holds its own plane instead of forcing all opposite walls into one slope group.
+        const opposites = tops.map(() => new Set());
+        for (const [a, b] of ridgePairs) {
+            opposites[a].add(b);
+            opposites[b].add(a);
+        }
+        const shared = tops.map((faceTops, i) => opposites[i].size > 1 || (faceTops.length > 1 && !isLevel(faceTops)));
+        const group = tops.map((_, i) => i);
+        const root = (i) => {
+            while (group[i] !== i)
+                i = group[i];
+            return i;
+        };
+        const union = (a, b) => {
+            group[root(a)] = root(b);
+        };
+        for (const [a, b] of ridgePairs) {
+            if (!shared[a] && !shared[b])
+                union(a, b);
+        }
+        for (const members of apexFaces.values()) {
+            const [first, ...rest] = members.filter((face) => !shared[face]);
+            if (first !== undefined)
+                rest.forEach((face) => union(first, face));
+        }
+        return tops.map((faceTops, i) => ({ tops: faceTops, group: root(i), shared: shared[i] }));
+    }
+    /** The vertices above all their neighbours, as a nearly square wing's pyramid meets in a point. */
+    apexesOf(vertices, polygons) {
+        const isApex = vertices.map((vertex) => vertex[2] > this.epsilon);
+        for (const polygon of polygons) {
+            polygon.forEach((index, i) => {
+                const height = vertices[index][2];
+                const around = [polygon[(i + 1) % polygon.length], polygon[(i - 1 + polygon.length) % polygon.length]];
+                for (const other of around) {
+                    if (other !== index && vertices[other][2] > height - this.weld)
+                        isApex[index] = false;
+                }
+            });
+        }
+        const apexes = new Set();
+        isApex.forEach((apex, index) => apex && apexes.add(index));
+        return apexes;
+    }
+    /** A level edge above the eaves: where two faces meet at their top. */
+    isRidgeEdge(from, to) {
+        return (from[2] > this.epsilon &&
+            Math.abs(from[2] - to[2]) < this.weld &&
+            Math.hypot(to[0] - from[0], to[1] - from[1]) > this.weld);
+    }
+    /**
+     * Whether a face's outline turns straight back along itself, as where two faces both claim one side of a ridge.
+     * Segments shorter than the weld tolerance have no reliable direction and are skipped.
+     */
+    foldsBack(polygon, vertices) {
+        return polygon.some((index, i) => {
+            const a = vertices[polygon[(i - 1 + polygon.length) % polygon.length]];
+            const b = vertices[index];
+            const c = vertices[polygon[(i + 1) % polygon.length]];
+            const [abx, aby, cbx, cby] = [b[0] - a[0], b[1] - a[1], c[0] - b[0], c[1] - b[1]];
+            const lengths = Math.hypot(abx, aby) * Math.hypot(cbx, cby);
+            return (lengths > this.weld * this.weld &&
+                Math.abs(abx * cby - aby * cbx) < FOLD_TOLERANCE * lengths &&
+                abx * cbx + aby * cby < 0);
+        });
+    }
+}
+/** The solution with the gentlest spread of slopes, the earlier one where two tie. */
+const gentlest = (solutions) => solutions.reduce((best, solution) => solution && (!best || solution.slopeRatio < best.slopeRatio * (1 - RATIO_TOLERANCE)) ? solution : best, null);
+/** The height a group's weight steers toward the target; none where it has no ridge, or holds between two. */
+function steeringHeight(tops, isSharedWall, shared) {
+    if (!tops.length || (shared === 'hold' && (isSharedWall || !isLevel(tops))))
+        return undefined;
+    return Math.max(...tops);
+}
+function topsByGroup(faces) {
+    const tops = new Map();
+    for (const face of faces) {
+        const group = tops.get(face.group);
+        if (group)
+            group.push(...face.tops);
+        else
+            tops.set(face.group, [...face.tops]);
+    }
+    return tops;
+}
+/** Each group's faces at the geometric mean of their weights, so a group just merged by a new ridge starts as one. */
+function shareWithinGroups(faces, weights) {
+    const logs = new Map();
+    faces.forEach((face, i) => {
+        var _a;
+        const group = (_a = logs.get(face.group)) !== null && _a !== void 0 ? _a : { sum: 0, count: 0 };
+        group.sum += Math.log(weights[i]);
+        group.count++;
+        logs.set(face.group, group);
+    });
+    return faces.map((face) => {
+        const { sum, count } = logs.get(face.group);
+        return Math.exp(sum / count);
+    });
+}
+/** Whether every group's faces share one slope; the nudge CGAL may need leaves them a hair apart. */
+function isSymmetric(faces, weights) {
+    const first = new Map();
+    return faces.every((face, i) => {
+        const weight = weights[i];
+        const shared = first.get(face.group);
+        if (shared === undefined)
+            first.set(face.group, weight);
+        return shared === undefined || Math.abs(weight - shared) <= WEIGHT_TOLERANCE * shared;
+    });
+}
+const neighbour = (weights, i, step) => weights[(i + step + weights.length) % weights.length];
+/** Holds one anchor weight fixed and scales the others, so the slopes' ratios change even where no weight is 1. */
+function nudged(weights, nudge) {
+    if (nudge === 1)
+        return [...weights];
+    const anchor = weights.indexOf(1) !== -1 ? 1 : weights[0];
+    return weights.map((weight) => (Math.abs(weight - anchor) < WEIGHT_TOLERANCE ? weight : weight * nudge));
+}
+const spread = (heights) => Math.max(...heights) - Math.min(...heights);
+const isLevel = (heights) => spread(heights) <= LEVEL_TOLERANCE * Math.max(...heights);
+/**
+ * Whether two ring edges are parallel walls facing each other, the two sides of a ridge. Faces of walls facing one way
+ * also meet level where one is steeper than the other, and keep their own slopes.
+ */
+function areOpposite(ring, a, b) {
+    const direction = (i) => {
+        const [x0, y0] = ring[i];
+        const [x1, y1] = ring[i + 1];
+        const length = Math.hypot(x1 - x0, y1 - y0) || 1;
+        return [(x1 - x0) / length, (y1 - y0) / length];
+    };
+    const [ax, ay] = direction(a);
+    const [bx, by] = direction(b);
+    return ax * bx + ay * by < -1 + FOLD_TOLERANCE;
+}
+function signedArea(ring) {
+    let area = 0;
+    for (let i = 0; i < ring.length - 1; i++)
+        area += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
+    return area / 2;
+}
+const flatten = (arrays) => [].concat(...arrays);
+
 class SkeletonBuilder {
     /**
      * Initializes the WebAssembly module. Must be called before any other method.
@@ -75,7 +531,7 @@ class SkeletonBuilder {
      * @param weights One row per ring, one weight per edge: `weights[r][i]` is the edge from vertex `i` to vertex `i + 1`
      * of ring `r`. A weight is the slope of its face (tan of its pitch). Omitted, every weight is 1, which gives the
      * unweighted straight skeleton.
-     * @returns The skeleton, its faces in edge order, or null where CGAL could not build it.
+     * @returns The skeleton, its faces in edge order, or null where CGAL could not build it, as where it throws.
      */
     static buildFromPolygon(coordinates, weights) {
         this.checkModule();
@@ -91,10 +547,21 @@ class SkeletonBuilder {
         const rowSizes = new Uint32Array(rowWeights.map((row) => row.length));
         const rowSizesPtr = this.module._malloc(rowSizes.byteLength);
         this.module.HEAPU32.set(rowSizes, rowSizesPtr / 4);
-        const ptr = this.module._create_weighted_straight_skeleton(inputPtr, weightsPtr, rowSizesPtr, rowSizes.length);
-        this.module._free(inputPtr);
-        this.module._free(weightsPtr);
-        this.module._free(rowSizesPtr);
+        let ptr = 0;
+        const stack = this.module.stackSave();
+        try {
+            ptr = this.module._create_weighted_straight_skeleton(inputPtr, weightsPtr, rowSizesPtr, rowSizes.length);
+        }
+        catch (_a) {
+            // CGAL threw: its C++ exception crosses the WebAssembly boundary as a bare number, past the frames that would
+            // have restored the stack.
+            this.module.stackRestore(stack);
+        }
+        finally {
+            this.module._free(inputPtr);
+            this.module._free(weightsPtr);
+            this.module._free(rowSizesPtr);
+        }
         if (ptr === 0) {
             return null;
         }
@@ -102,6 +569,28 @@ class SkeletonBuilder {
         this.module._free(ptr);
         const faces = this.facesByEdge(polygons, rowSizes);
         return faces && { vertices, polygons: faces };
+    }
+    /**
+     * Builds the skeleton of one ring with every ridge at one height, by reweighting its faces: a weight is a face's
+     * slope, so steepening or flattening a wing moves its ridge. Opposite faces of a standalone wing keep one slope; a wall
+     * running along two parallel wings of different widths holds one plane while each opposite wall adjusts to meet it.
+     * @param ring A counter-clockwise ring, its first vertex repeated at the end, to within `options.weld`. Holes are not
+     * supported.
+     * @param options Tolerances, in the ring's units. They default to fractions of its scale.
+     * @returns The skeleton, welded, with its weights, or null where the ring is not counter-clockwise, CGAL cannot build
+     * it, or no weighting levels its ridges, as an L whose wing is wider than long, its outer wall carrying both ridges.
+     */
+    static buildWithEqualRidges(ring, options) {
+        this.checkModule();
+        return equalRidges((points, weights) => this.buildFromPolygon([points], [weights]), ring, options);
+    }
+    /**
+     * Merges the skeleton vertices closer than `tolerance`, which CGAL can return twice at one point, and drops the
+     * polygon edges that leaves empty and the vertices no polygon uses. Input vertices keep their indices.
+     * @param tolerance A distance, in the skeleton's units. Defaults to 1e-5 of its scale.
+     */
+    static weld(skeleton, tolerance = scaleOf(skeleton.vertices) * WELD_PER_SCALE) {
+        return weldSkeleton(skeleton, tolerance);
     }
     /**
      * CGAL creates one face per input vertex, for the edge that ends at that vertex, and starts the face there. Moves each

@@ -16,6 +16,27 @@ interface Skeleton {
     vertices: Vertex[];
     polygons: Polygon[];
 }
+
+interface EqualRidgesOptions {
+    /**
+     * Distance under which two skeleton vertices are one point: CGAL can return a point twice, a hair apart. Defaults to
+     * 1e-5 of the ring's scale, its largest coordinate or its extent, whichever is larger.
+     */
+    weld?: number;
+    /** Height under which a vertex stands on the eaves, and under which two heights are one. Defaults to 1e-7 of the scale. */
+    epsilon?: number;
+}
+interface EqualRidges {
+    /** The skeleton, its coincident vertices welded and its ridges exactly at `height`. `polygons[i]` is the face of edge `i`. */
+    skeleton: Skeleton;
+    /** One per edge, as `buildFromPolygon` takes them: the slope of each face. */
+    weights: number[];
+    /** The height every ridge stands at. */
+    height: number;
+    /** The steepest weight over the gentlest. */
+    slopeRatio: number;
+}
+
 declare class SkeletonBuilder {
     private static module;
     /**
@@ -37,9 +58,26 @@ declare class SkeletonBuilder {
      * @param weights One row per ring, one weight per edge: `weights[r][i]` is the edge from vertex `i` to vertex `i + 1`
      * of ring `r`. A weight is the slope of its face (tan of its pitch). Omitted, every weight is 1, which gives the
      * unweighted straight skeleton.
-     * @returns The skeleton, its faces in edge order, or null where CGAL could not build it.
+     * @returns The skeleton, its faces in edge order, or null where CGAL could not build it, as where it throws.
      */
     static buildFromPolygon(coordinates: number[][][], weights?: number[][]): Skeleton | null;
+    /**
+     * Builds the skeleton of one ring with every ridge at one height, by reweighting its faces: a weight is a face's
+     * slope, so steepening or flattening a wing moves its ridge. Opposite faces of a standalone wing keep one slope; a wall
+     * running along two parallel wings of different widths holds one plane while each opposite wall adjusts to meet it.
+     * @param ring A counter-clockwise ring, its first vertex repeated at the end, to within `options.weld`. Holes are not
+     * supported.
+     * @param options Tolerances, in the ring's units. They default to fractions of its scale.
+     * @returns The skeleton, welded, with its weights, or null where the ring is not counter-clockwise, CGAL cannot build
+     * it, or no weighting levels its ridges, as an L whose wing is wider than long, its outer wall carrying both ridges.
+     */
+    static buildWithEqualRidges(ring: number[][], options?: EqualRidgesOptions): EqualRidges | null;
+    /**
+     * Merges the skeleton vertices closer than `tolerance`, which CGAL can return twice at one point, and drops the
+     * polygon edges that leaves empty and the vertices no polygon uses. Input vertices keep their indices.
+     * @param tolerance A distance, in the skeleton's units. Defaults to 1e-5 of its scale.
+     */
+    static weld(skeleton: Skeleton, tolerance?: number): Skeleton;
     /**
      * CGAL creates one face per input vertex, for the edge that ends at that vertex, and starts the face there. Moves each
      * face to the index of its edge, starting with the edge's two vertices. Null where the faces are not laid out that way,
@@ -53,4 +91,4 @@ declare class SkeletonBuilder {
 }
 
 export { SkeletonBuilder };
-export type { Polygon, Skeleton, Vertex };
+export type { EqualRidges, EqualRidgesOptions, Polygon, Skeleton, Vertex };

@@ -1,5 +1,10 @@
 //@ts-ignore
 import Module from '../core/build/main.js';
+import { equalRidges, EqualRidges, EqualRidgesOptions } from './equalRidges';
+import { Polygon, Skeleton, Vertex } from './types';
+import { scaleOf, WELD_PER_SCALE, weldSkeleton } from './weld';
+
+export type { EqualRidges, EqualRidgesOptions, Polygon, Skeleton, Vertex };
 
 interface WasmModule {
 	HEAPU8: Uint8Array;
@@ -7,28 +12,9 @@ interface WasmModule {
 	HEAPF32: Float32Array;
 	_malloc(size: number): number;
 	_free(ptr: number): void;
+	stackSave(): number;
+	stackRestore(pointer: number): void;
 	_create_weighted_straight_skeleton(ptr: number, weightsPtr: number, rowSizesPtr: number, rowCount: number): number;
-}
-
-/**
- * Each skeleton vertex is represented by x, y and time.
- * Time is the height of the vertex: an edge of weight w rises w per unit of distance travelled inward.
- */
-export type Vertex = [number, number, number];
-
-/**
- * Each polygon is represented by an array of vertex indices.
- */
-export type Polygon = number[];
-
-/**
- * Straight skeleton calculation result.
- * `vertices` starts with the input vertices, ring after ring in input order, without the closing duplicates.
- * `polygons[i]` is the face of edge `i`, edges numbered ring after ring, and starts with that edge's two vertices.
- */
-export interface Skeleton {
-	vertices: Vertex[];
-	polygons: Polygon[];
 }
 
 export class SkeletonBuilder {
@@ -60,7 +46,7 @@ export class SkeletonBuilder {
 	 * @param weights One row per ring, one weight per edge: `weights[r][i]` is the edge from vertex `i` to vertex `i + 1`
 	 * of ring `r`. A weight is the slope of its face (tan of its pitch). Omitted, every weight is 1, which gives the
 	 * unweighted straight skeleton.
-	 * @returns The skeleton, its faces in edge order, or null where CGAL could not build it.
+	 * @returns The skeleton, its faces in edge order, or null where CGAL could not build it, as where it throws.
 	 */
 	public static buildFromPolygon(coordinates: number[][][], weights?: number[][]): Skeleton | null {
 		this.checkModule();
@@ -83,11 +69,19 @@ export class SkeletonBuilder {
 		const rowSizesPtr = this.module._malloc(rowSizes.byteLength);
 		this.module.HEAPU32.set(rowSizes, rowSizesPtr / 4);
 
-		const ptr = this.module._create_weighted_straight_skeleton(inputPtr, weightsPtr, rowSizesPtr, rowSizes.length);
-
-		this.module._free(inputPtr);
-		this.module._free(weightsPtr);
-		this.module._free(rowSizesPtr);
+		let ptr = 0;
+		const stack = this.module.stackSave();
+		try {
+			ptr = this.module._create_weighted_straight_skeleton(inputPtr, weightsPtr, rowSizesPtr, rowSizes.length);
+		} catch {
+			// CGAL threw: its C++ exception crosses the WebAssembly boundary as a bare number, past the frames that would
+			// have restored the stack.
+			this.module.stackRestore(stack);
+		} finally {
+			this.module._free(inputPtr);
+			this.module._free(weightsPtr);
+			this.module._free(rowSizesPtr);
+		}
 
 		if (ptr === 0) {
 			return null;
@@ -98,6 +92,30 @@ export class SkeletonBuilder {
 
 		const faces = this.facesByEdge(polygons, rowSizes);
 		return faces && { vertices, polygons: faces };
+	}
+
+	/**
+	 * Builds the skeleton of one ring with every ridge at one height, by reweighting its faces: a weight is a face's
+	 * slope, so steepening or flattening a wing moves its ridge. Opposite faces of a standalone wing keep one slope; a wall
+	 * running along two parallel wings of different widths holds one plane while each opposite wall adjusts to meet it.
+	 * @param ring A counter-clockwise ring, its first vertex repeated at the end, to within `options.weld`. Holes are not
+	 * supported.
+	 * @param options Tolerances, in the ring's units. They default to fractions of its scale.
+	 * @returns The skeleton, welded, with its weights, or null where the ring is not counter-clockwise, CGAL cannot build
+	 * it, or no weighting levels its ridges, as an L whose wing is wider than long, its outer wall carrying both ridges.
+	 */
+	public static buildWithEqualRidges(ring: number[][], options?: EqualRidgesOptions): EqualRidges | null {
+		this.checkModule();
+		return equalRidges((points, weights) => this.buildFromPolygon([points], [weights]), ring, options);
+	}
+
+	/**
+	 * Merges the skeleton vertices closer than `tolerance`, which CGAL can return twice at one point, and drops the
+	 * polygon edges that leaves empty and the vertices no polygon uses. Input vertices keep their indices.
+	 * @param tolerance A distance, in the skeleton's units. Defaults to 1e-5 of its scale.
+	 */
+	public static weld(skeleton: Skeleton, tolerance = scaleOf(skeleton.vertices) * WELD_PER_SCALE): Skeleton {
+		return weldSkeleton(skeleton, tolerance);
 	}
 
 	/**
