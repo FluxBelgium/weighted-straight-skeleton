@@ -25,7 +25,7 @@ const skeleton = SkeletonBuilder.buildFromPolygon([ring], [[1, 5 / 3, 1, 5 / 3, 
 
 if (skeleton !== null) {
 	skeleton.vertices; // [x, y, time][]: time is the vertex height
-	skeleton.polygons; // number[][]: one face per input edge, as vertex indices
+	skeleton.polygons; // number[][]: polygons[i] is the face of edge i, as vertex indices starting with i and i + 1
 }
 ```
 
@@ -37,7 +37,7 @@ every weight at 1 it is the same skeleton.
 - Input polygon must have at least one ring.
 - The first ring is always the outer ring, and the rest are inner rings.
 - Outer rings must be counter-clockwise oriented and inner rings must be clockwise oriented.
-- All rings must be weakly simple.
+- All rings must be weakly simple, without repeated consecutive vertices.
 - Each ring must have a duplicate of the first vertex at the end.
 - Weights, when given, must have one row per ring and one value per edge, all greater than 0.
 

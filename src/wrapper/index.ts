@@ -23,6 +23,8 @@ export type Polygon = number[];
 
 /**
  * Straight skeleton calculation result.
+ * `vertices` starts with the input vertices, ring after ring in input order, without the closing duplicates.
+ * `polygons[i]` is the face of edge `i`, edges numbered ring after ring, and starts with that edge's two vertices.
  */
 export interface Skeleton {
 	vertices: Vertex[];
@@ -52,12 +54,13 @@ export class SkeletonBuilder {
 	 * Builds a skeleton from a polygon represented as an array of rings.
 	 * The polygon must have at least one ring. The first ring is always the outer ring, and the rest are inner rings.
 	 * Outer rings must be counter-clockwise oriented and inner rings must be clockwise oriented.
-	 * All rings must be weakly simple.
+	 * All rings must be weakly simple, without repeated consecutive vertices.
 	 * Each ring must have a duplicate of the first vertex at the end.
 	 * @param coordinates The polygon represented as an array of rings.
 	 * @param weights One row per ring, one weight per edge: `weights[r][i]` is the edge from vertex `i` to vertex `i + 1`
 	 * of ring `r`. A weight is the slope of its face (tan of its pitch). Omitted, every weight is 1, which gives the
 	 * unweighted straight skeleton.
+	 * @returns The skeleton, its faces in edge order, or null where CGAL could not build it.
 	 */
 	public static buildFromPolygon(coordinates: number[][][], weights?: number[][]): Skeleton | null {
 		this.checkModule();
@@ -90,10 +93,31 @@ export class SkeletonBuilder {
 			return null;
 		}
 
-		const skeleton = this.parseSkeleton(ptr);
+		const { vertices, polygons } = this.parseSkeleton(ptr);
 		this.module._free(ptr);
 
-		return skeleton;
+		const faces = this.facesByEdge(polygons, rowSizes);
+		return faces && { vertices, polygons: faces };
+	}
+
+	/**
+	 * CGAL creates one face per input vertex, for the edge that ends at that vertex, and starts the face there. Moves each
+	 * face to the index of its edge, starting with the edge's two vertices. Null where the faces are not laid out that way,
+	 * as where CGAL dropped a repeated vertex.
+	 */
+	private static facesByEdge(polygons: Polygon[], ringSizes: Uint32Array): Polygon[] | null {
+		const faces: Polygon[] = [];
+		let offset = 0;
+		for (const size of ringSizes) {
+			for (let start = offset; start < offset + size; start++) {
+				const end = offset + ((start - offset + 1) % size);
+				const face = polygons[end];
+				if (!face || face[0] !== end || face[face.length - 1] !== start) return null;
+				faces.push([start, ...face.slice(0, -1)]);
+			}
+			offset += size;
+		}
+		return faces.length === polygons.length ? faces : null;
 	}
 
 	private static parseSkeleton(ptr: number): Skeleton {
