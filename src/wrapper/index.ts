@@ -46,7 +46,8 @@ export class SkeletonBuilder {
 	 * @param weights One row per ring, one weight per edge: `weights[r][i]` is the edge from vertex `i` to vertex `i + 1`
 	 * of ring `r`. A weight is the slope of its face (tan of its pitch). Omitted, every weight is 1, which gives the
 	 * unweighted straight skeleton.
-	 * @returns The skeleton, its faces in edge order, or null where CGAL could not build it, as where it throws.
+	 * @returns The skeleton, its faces in edge order, or null where CGAL could not build it: where it throws, where a ring
+	 * is not simple or not oriented, and where the build runs away, which the module stops within milliseconds.
 	 */
 	public static buildFromPolygon(coordinates: number[][][], weights?: number[][]): Skeleton | null {
 		this.checkModule();
@@ -74,8 +75,8 @@ export class SkeletonBuilder {
 		try {
 			ptr = this.module._create_weighted_straight_skeleton(inputPtr, weightsPtr, rowSizesPtr, rowSizes.length);
 		} catch {
-			// CGAL threw: its C++ exception crosses the WebAssembly boundary as a bare number, past the frames that would
-			// have restored the stack.
+			// The module catches what CGAL throws, but a C++ exception that escapes it, as running out of memory, crosses
+			// into JS past the frames that would have restored the stack.
 			this.module.stackRestore(stack);
 		} finally {
 			this.module._free(inputPtr);

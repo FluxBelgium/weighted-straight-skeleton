@@ -22,11 +22,17 @@ add_executable(main main.cpp)
 if (EMSCRIPTEN) 
     set(CMAKE_EXECUTABLE_SUFFIX ".js")
 
+    # Native Wasm exceptions, at compile and link time, so that C++ catches them: construct_skeleton catches what the
+    # build throws, the step cap of patches/ included, and returns a null skeleton, freeing the builder on the way.
+    # Without them the throw crosses into JS past every destructor, leaving about 22 KB behind per call. They cost
+    # about 5 % of a build, and need Chrome 95, Firefox 100, Safari 15.2 or Node 17.
+    target_compile_options(main PRIVATE -fwasm-exceptions)
+    set(EMSCRIPTEN_LINK_FLAGS "${EMSCRIPTEN_LINK_FLAGS} -fwasm-exceptions")
+
     set(EMSCRIPTEN_LINK_FLAGS "${EMSCRIPTEN_LINK_FLAGS} -O3")
     set(EMSCRIPTEN_LINK_FLAGS "${EMSCRIPTEN_LINK_FLAGS} -s ALLOW_MEMORY_GROWTH=1")
     set(EMSCRIPTEN_LINK_FLAGS "${EMSCRIPTEN_LINK_FLAGS} -s DEMANGLE_SUPPORT=1")
     set(EMSCRIPTEN_LINK_FLAGS "${EMSCRIPTEN_LINK_FLAGS} -s ASSERTIONS=1")
-    set(EMSCRIPTEN_LINK_FLAGS "${EMSCRIPTEN_LINK_FLAGS} -s NO_DISABLE_EXCEPTION_CATCHING")
     set(EMSCRIPTEN_LINK_FLAGS "${EMSCRIPTEN_LINK_FLAGS} --no-entry")
     set(EMSCRIPTEN_LINK_FLAGS "${EMSCRIPTEN_LINK_FLAGS} -s SINGLE_FILE")
     set(EMSCRIPTEN_LINK_FLAGS "${EMSCRIPTEN_LINK_FLAGS} -s ENVIRONMENT='web,node'")

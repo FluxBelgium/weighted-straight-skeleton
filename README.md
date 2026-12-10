@@ -31,7 +31,12 @@ if (skeleton !== null) {
 
 The result has the same shape as [`straight-skeleton`](https://github.com/StrandedKitty/straight-skeleton)'s, and with
 every weight at 1 it is the same skeleton. `buildFromPolygon` returns null where CGAL cannot build the skeleton, including
-where it throws.
+where it throws, where a ring is not simple or not oriented as below, and where the build runs away.
+
+Every call ends in bounded time. In Wasm, CGAL's predicates decide in plain doubles, and on some inputs, weighted ones in
+particular, they leave the skeleton inconsistent, so that one of CGAL's loops would never end. Each loop of the build is
+capped, at a step count far above what a valid build takes, and a build that reaches it stops within milliseconds and
+returns null. The cap is a patch to CGAL, `src/core/patches/`, which `install_libraries.sh` applies.
 
 ### Every ridge at one height
 
@@ -65,15 +70,16 @@ The options are in the ring's units: `weld`, the distance under which two skelet
 `epsilon`, the height under which a vertex stands on the eaves. Both default to fractions of the ring's scale (its
 largest coordinate or its extent). Coordinates cross into the Wasm module as float32, so keep rings near the origin.
 
-The solver calls CGAL up to a few dozen times per ring. CGAL can loop forever on some weightings, rarely, and nothing
-here times it out: run it in a worker where that matters.
+The solver calls CGAL up to a few dozen times per ring. A weighting on which CGAL would loop forever returns null, as
+above, and the solver tries its next one.
 
 ### Input requirements
 
 - Input polygon must have at least one ring.
 - The first ring is always the outer ring, and the rest are inner rings.
 - Outer rings must be counter-clockwise oriented and inner rings must be clockwise oriented.
-- All rings must be weakly simple, without repeated consecutive vertices.
+- All rings must be simple: no ring may touch or cross itself, nor repeat a vertex. Consecutive collinear vertices are
+  fine.
 - Each ring must have a duplicate of the first vertex at the end.
 - Weights, when given, must have one row per ring and one value per edge, all greater than 0.
 
@@ -85,12 +91,14 @@ Note: Tested with emscripten version 3.1.16
 2. Run `pnpm install` to install dependencies.
 3. Optionally, rebuild the Wasm module:
    1. Install [Emscripten](https://emscripten.org/docs/getting_started/downloads.html) and make sure that it's in your PATH.
-   2. `cd src/core`, then `sh ./install_libraries.sh` to download and unpack all dependencies.
+   2. `cd src/core`, then `sh ./install_libraries.sh` to download and unpack all dependencies, and patch CGAL.
    3. `mkdir build && cd build` to create a build directory.
    4. `emcmake cmake ..` to generate the build files.
    5. `emmake make` to build the Wasm module. Rerun this whenever your .cpp files change.
 4. Run `pnpm run build` to build the library or `pnpm run dev` to start a development server that watches for changes.
 5. Run `pnpm test` to test the built library (`dist/index.node.js`).
+6. Optionally, `node test/fuzz-loop.mjs [seconds] [workers]` builds random rings with random weights, each call in a
+   worker, and saves any call that does not return within 2 s to `test/fixtures/`.
 
 ## References
 

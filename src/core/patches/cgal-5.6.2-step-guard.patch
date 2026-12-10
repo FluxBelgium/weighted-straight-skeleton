@@ -1,0 +1,184 @@
+Bounds every unbounded loop of CGAL 5.6.2's straight skeleton builder, for weighted-straight-skeleton.
+
+In Wasm the FPU cannot round upward, so CGAL's filtered predicates decide in plain doubles (see src/core/main.cpp).
+On near-coincident events, weighted footprints in particular, they can order events inconsistently and leave the
+halfedge structure broken: then a walk around a face or a node (MergeCoincidentNodes, PreprocessMultinode,
+EnforceSimpleConnectedness) never gets back to its start, and the call never returns. That froze the browser tab or the
+pricing server.
+
+GuardStep counts the steps of every such loop, and of the event loop, and throws std::runtime_error past a cap set from
+the input size in InitPhase. construct_skeleton already catches it and returns a null skeleton, so the module returns
+null. A valid build stays far below the cap. Define CGAL_SLS_STEP_GUARD_TRACE to print which loop tripped it.
+
+Applied by install_libraries.sh after extracting CGAL.
+
+diff -ru a/include/CGAL/Straight_skeleton_2/Straight_skeleton_builder_2_impl.h b/include/CGAL/Straight_skeleton_2/Straight_skeleton_builder_2_impl.h
+--- a/include/CGAL/Straight_skeleton_2/Straight_skeleton_builder_2_impl.h
++++ b/include/CGAL/Straight_skeleton_2/Straight_skeleton_builder_2_impl.h
+@@ -44,6 +44,8 @@
+  ,mFaceID(0)
+  ,mEventID(0)
+  ,mStepID(0)
++ ,mGuardSteps(0)
++ ,mGuardCap(0)
+  ,mMaxTime(aMaxTime)
+  ,mPQ(mEventCompare)
+  ,mSSkel( new SSkel() )
+@@ -712,6 +714,9 @@
+ void Straight_skeleton_builder_2<Gt,Ss,V>::InitPhase()
+ {
+   mVisitor.on_initialization_started(static_cast<int>(mSSkel->size_of_vertices()));
++  const std::size_t lN = mSSkel->size_of_vertices();
++  mGuardSteps = 0 ;
++  mGuardCap = CGAL_SLS_STEP_GUARD_CAP(lN) ;
+   CreateContourBisectors();
+   HarmonizeSpeeds();
+   CreateInitialEvents();
+@@ -1566,6 +1571,7 @@
+ 
+   for (;;)
+   {
++    GuardStep("Propagate");
+     InsertNextSplitEventsInPQ();
+ 
+     if ( !mPQ.empty() )
+@@ -1817,6 +1823,7 @@
+   //  The bisectors around each node that must be relinked to the first node (which will be kept in place of the multinode)
+   do
+   {
++    GuardStep("PreprocessMultinode");
+     ++ aMN.size ;
+     Halfedge_handle nx = validate(h->next());
+     if ( nx != aMN.end )
+@@ -1828,6 +1835,7 @@
+     Halfedge_handle ccw_end = validate(h->next()->opposite());
+     for(;;)
+     {
++      GuardStep("PreprocessMultinode around node");
+       ccw = validate(ccw->opposite()->prev()) ;
+       if ( ccw != ccw_end )
+         aMN.bisectors_to_relink.push_back(ccw);
+@@ -1861,6 +1869,7 @@
+ 
+   do
+   {
++    GuardStep("ProcessMultinode");
+     if ( h->vertex()->has_infinite_time() || IsExcluded(h->vertex()))
+       lDoNotProcess = true ;
+   }
+@@ -1873,6 +1882,7 @@
+     Halfedge_handle h = aMN.begin ;
+     do
+     {
++      GuardStep("ProcessMultinode exclude");
+       Exclude(h->vertex());
+     }
+     while ( h = h->next(), h != aMN.end ) ;
+@@ -1973,6 +1983,7 @@
+ 
+       while ( h != last )
+       {
++        GuardStep("MergeCoincidentNodes");
+         Vertex_handle v = validate(h->vertex());
+ 
+         if ( ! v->has_infinite_time() )
+@@ -2068,6 +2079,7 @@
+     Halfedge_handle done = h;
+     do
+     {
++      GuardStep("EnforceSimpleConnectedness face");
+       visited_halfedges.at(h->id()) = true ;
+ 
+       if ( h == contour_h )
+@@ -2087,6 +2099,7 @@
+     Halfedge_handle extreme_h = h ;
+     do
+     {
++      GuardStep("EnforceSimpleConnectedness hole");
+       CGAL::Comparison_result res = CompareEvents( h->vertex() , extreme_h->vertex() ) ;
+       if ( res == CGAL::LARGER )
+         extreme_h = h ;
+@@ -2175,6 +2188,7 @@
+         Halfedge_handle other_hole_done = *hole_hj, other_hole_h = *hole_hj;
+         do
+         {
++          GuardStep("EnforceSimpleConnectedness other hole");
+           test_halfedge(other_hole_h);
+           other_hole_h = other_hole_h->next() ; // next halfedge of the hole
+         }
+@@ -2189,6 +2203,7 @@
+       Halfedge_handle done = contour_h, h = contour_h->next(); // no point checking the contour edge
+       do
+       {
++        GuardStep("EnforceSimpleConnectedness border");
+         test_halfedge(h);
+         h = h->next() ;
+       }
+@@ -2423,6 +2438,7 @@
+   // of the algorithm.
+   for(;;)
+   {
++    GuardStep("FinishUp");
+     if(!MergeCoincidentNodes())
+       break;
+   }
+diff -ru a/include/CGAL/Straight_skeleton_builder_2.h b/include/CGAL/Straight_skeleton_builder_2.h
+--- a/include/CGAL/Straight_skeleton_builder_2.h
++++ b/include/CGAL/Straight_skeleton_builder_2.h
+@@ -28,6 +28,9 @@
+ #include <boost/mpl/bool.hpp>
+ 
+ #include <algorithm>
++#include <cstddef>
++#include <cstdio>
++#include <stdexcept>
+ #include <exception>
+ #include <iostream>
+ #include <list>
+@@ -38,6 +41,13 @@
+ #include <sstream>
+ #include <utility>
+ 
++// weighted-straight-skeleton patch: the most steps the loops of one build may take, for an input of n vertices. A valid
++// build takes about 12 n at most: each walk is linear, but the event queue can hold a split event per reflex vertex and
++// edge, so the bound is quadratic. Past it, a runaway build stops within milliseconds.
++#ifndef CGAL_SLS_STEP_GUARD_CAP
++#define CGAL_SLS_STEP_GUARD_CAP(n) (16 * (n) * ((n) + 4) + 1024)
++#endif
++
+ namespace CGAL {
+ 
+ template<class SSkel_>
+@@ -1167,6 +1177,21 @@
+   }
+   void InitPhase();
+ 
++  // weighted-straight-skeleton patch. Counts one step of a loop of the build, and throws past mGuardCap, which InitPhase
++  // sets from the input size. On some inputs, weighted ones in particular, rounding leaves the event queue or the
++  // halfedge structure inconsistent, and a loop that waits for the queue to empty or a walk to get back to its start
++  // never ends. construct_skeleton turns the throw into a null skeleton.
++  void GuardStep( [[maybe_unused]] char const* aWhere )
++  {
++    if ( ++ mGuardSteps > mGuardCap )
++    {
++#ifdef CGAL_SLS_STEP_GUARD_TRACE
++      std::fprintf(stderr, "skeleton step cap in %s after %zu steps\n", aWhere, mGuardSteps);
++#endif
++      throw std::runtime_error("skeleton step cap");
++    }
++  }
++
+   void SetupNewNode( Vertex_handle aNode );
+ 
+   Vertex_handle_pair LookupOnSLAV ( Halfedge_handle aOBorder, EventPtr const& aEvent, Site& rSite ) ;
+@@ -1237,6 +1262,10 @@
+   int mEventID  ;
+   int mStepID   ;
+ 
++  // weighted-straight-skeleton patch: steps taken by the loops of the build, and the most it may take (see GuardStep).
++  std::size_t mGuardSteps ;
++  std::size_t mGuardCap ;
++
+   boost::optional<FT> mMaxTime ;
+ 
+   PQ mPQ ;
