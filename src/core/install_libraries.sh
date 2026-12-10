@@ -12,6 +12,8 @@ echo "Downloading "$CGAL_NAME
 wget -nc -q --show-progress -O lib/downloads/$CGAL_NAME $CGAL_URL
 echo "Extracting"
 tar -xf lib/downloads/$CGAL_NAME -C lib
+echo "Patching"
+patch -p1 -d lib/CGAL-$CGAL_VERSION < patches/cgal-$CGAL_VERSION-step-guard.patch || exit 1
 echo "Done"
 
 # ##################################### BOOST #####################################

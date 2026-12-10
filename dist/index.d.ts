@@ -58,7 +58,8 @@ declare class SkeletonBuilder {
      * @param weights One row per ring, one weight per edge: `weights[r][i]` is the edge from vertex `i` to vertex `i + 1`
      * of ring `r`. A weight is the slope of its face (tan of its pitch). Omitted, every weight is 1, which gives the
      * unweighted straight skeleton.
-     * @returns The skeleton, its faces in edge order, or null where CGAL could not build it, as where it throws.
+     * @returns The skeleton, its faces in edge order, or null where CGAL could not build it: where it throws, where a ring
+     * is not simple or not oriented, and where the build runs away, which the module stops within milliseconds.
      */
     static buildFromPolygon(coordinates: number[][][], weights?: number[][]): Skeleton | null;
     /**

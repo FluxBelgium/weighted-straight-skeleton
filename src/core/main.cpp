@@ -1,4 +1,9 @@
 #ifdef EMSCRIPTEN
+// Wasm cannot switch the FPU to round upward, as CGAL's interval arithmetic expects, so its intervals come out as
+// points and the predicates decide in plain doubles. Near-coincident events can then be ordered inconsistently, down to
+// a halfedge structure that a walk never gets round: the patched builder caps its loops for that (see
+// patches/). CGAL_ALWAYS_ROUND_TO_NEAREST would make the intervals sound, and those builds exact, but
+// rectilinear footprints then fall back to exact arithmetic on nearly every predicate: about 10 times slower.
 // #define CGAL_ALWAYS_ROUND_TO_NEAREST
 #define CGAL_NO_ASSERTIONS
 #define CGAL_NO_PRECONDITIONS
@@ -8,7 +13,6 @@
 #include <emscripten/bind.h>
 #endif
 
-#include <cassert>
 #include <cstdint>
 #include <tuple>
 #include <unordered_map>
@@ -20,7 +24,9 @@
 #include <CGAL/create_weighted_straight_skeleton_from_polygon_with_holes_2.h>
 #include <boost/shared_ptr.hpp>
 
-// Override make_certain to fix errors. Not sure why Uncertain doesn't work properly in Wasm environment.
+// An undecided predicate takes the lower bound of its interval instead of throwing to fall back to exact arithmetic.
+// Without CGAL_ALWAYS_ROUND_TO_NEAREST the intervals are points, so this only decides the rare case they are not, as
+// fast as the rest.
 template <>
 bool CGAL::Uncertain<bool>::make_certain() const
 {
@@ -40,24 +46,28 @@ typedef CGAL::Polygon_with_holes_2<K> Polygon_with_holes;
 typedef CGAL::Straight_skeleton_2<K> Ss;
 typedef boost::shared_ptr<Ss> SsPtr;
 
-// Decodes rings from data and generates a polygon with holes.
+// Decodes rings from data into poly, and returns whether CGAL can build its skeleton: every ring simple, the outer one
+// counter-clockwise and the holes clockwise. CGAL only checks that under assertions, and on such a ring it can read
+// through a null handle, which Wasm does not trap: the heap is then corrupt for every later call.
 // Data contains a list of rings, each ring is represented by a number of points (uint32_t), followed by the points
 // themselves (each point is represented by 2 floats: x, y).
 // The last value is 0.
-Polygon_with_holes decode_polygon(void* data)
+bool decode_polygon(void* data, Polygon_with_holes& poly)
 {
     uint32_t* data_uint32 = (uint32_t*)data;
     uint32_t points = data_uint32[0];
 
-    assert(points != 0);
-    assert(points > 2);
+    if (points < 3)
+    {
+        return false;
+    }
 
     ++data_uint32;
 
     Polygon_2 outer;
     Polygon_2 hole;
-    Polygon_with_holes poly;
     bool outer_set = false;
+    bool valid = true;
 
     while (points != 0)
     {
@@ -79,19 +89,19 @@ Polygon_with_holes decode_polygon(void* data)
 
         if (!outer_set)
         {
-            assert(outer.is_counterclockwise_oriented());
+            valid = valid && outer.size() >= 3 && outer.is_simple() && outer.is_counterclockwise_oriented();
             poly = Polygon_with_holes(outer);
             outer_set = true;
         }
         else
         {
-            assert(hole.is_clockwise_oriented());
+            valid = valid && hole.size() >= 3 && hole.is_simple() && hole.is_clockwise_oriented();
             poly.add_hole(hole);
             hole.clear();
         }
     }
 
-    return poly;
+    return valid;
 }
 
 // Decodes the weights: rowCount rows, row i holding rowSizesPtr[i] floats, one per edge of ring i.
@@ -141,12 +151,20 @@ void* serialize_skeleton(SsPtr iss)
     std::vector<std::vector<uint32_t>> faces;
     size_t total_vertices = 0;
 
+    // A face has fewer halfedges than the skeleton: a walk that has not got back to its start by then never will.
+    const size_t max_face_size = iss->size_of_halfedges();
+
     for (auto face = iss->faces_begin(); face != iss->faces_end(); ++face)
     {
         std::vector<uint32_t> face_polygon;
 
         for (auto h = face->halfedge();;)
         {
+            if (face_polygon.size() >= max_face_size)
+            {
+                return nullptr;
+            }
+
             face_polygon.push_back(vertex_map[h->vertex()]);
             ++total_vertices;
 
@@ -195,7 +213,12 @@ extern "C"
     EMSCRIPTEN_KEEPALIVE
     void* create_weighted_straight_skeleton(void* data, float* weightsPtr, unsigned int* rowSizesPtr, unsigned int rowCount)
     {
-        const Polygon_with_holes pwh = decode_polygon(data);
+        Polygon_with_holes pwh;
+        if (!decode_polygon(data, pwh))
+        {
+            return nullptr;
+        }
+
         const std::vector<std::vector<double>> weights = decode_weights(weightsPtr, rowSizesPtr, rowCount);
 
         return serialize_skeleton(CGAL::create_interior_weighted_straight_skeleton_2(pwh, weights, K()));
