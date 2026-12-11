@@ -85,7 +85,7 @@ above, and the solver tries its next one.
 
 ## Development
 
-Note: Tested with emscripten version 3.1.16
+Note: Tested with emscripten version 3.1.27, the first to build an ES module that runs on Node (`-sEXPORT_ES6`).
 
 1. Clone this repository.
 2. Run `pnpm install` to install dependencies.
@@ -96,7 +96,7 @@ Note: Tested with emscripten version 3.1.16
    4. `emcmake cmake ..` to generate the build files.
    5. `emmake make` to build the Wasm module. Rerun this whenever your .cpp files change.
 4. Run `pnpm run build` to build the library or `pnpm run dev` to start a development server that watches for changes.
-5. Run `pnpm test` to test the built library (`dist/index.node.js`).
+5. Run `pnpm test` to test the built library (`dist/index.node.mjs`).
 6. Optionally, `node test/fuzz-loop.mjs [seconds] [workers]` builds random rings with random weights, each call in a
    worker, and saves any call that does not return within 2 s to `test/fixtures/`.
 

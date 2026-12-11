@@ -18,6 +18,7 @@ export default [
         // Falls die Library externe Abhängigkeiten hat
       }
     },
+    external: ['module'],
     plugins: [
       replace({
         'process.env.NODE_ENV': JSON.stringify('production'),
@@ -37,15 +38,15 @@ export default [
     ]
   },
   
-  // Node.js Build (CommonJS)
+  // Node.js Build (ES module): the Emscripten glue reaches Node's modules through import.meta.url, so it bundles as is.
   {
     input: 'src/wrapper/index.ts',
     output: {
-      file: 'dist/index.node.js',
-      format: 'cjs',
+      file: 'dist/index.node.mjs',
+      format: 'es',
       sourcemap: true
     },
-    external: ['fs', 'path', 'crypto'], // Externe Node.js-Module
+    external: ['module'],
     plugins: [
       resolve({ 
         preferBuiltins: true

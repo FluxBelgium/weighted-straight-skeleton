@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
+import { SkeletonBuilder } from '../dist/index.node.mjs';
 import { test } from 'node:test';
 
-const { SkeletonBuilder } = createRequire(import.meta.url)('../dist/index.node.js');
 await SkeletonBuilder.init();
 
 const closed = (points) => [...points, points[0]];
