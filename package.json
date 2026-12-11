@@ -1,6 +1,6 @@
 {
 	"name": "weighted-straight-skeleton",
-	"version": "1.0.1",
+	"version": "2.0.0",
 	"description": "Weighted straight skeleton algorithm",
 	"main": "dist/index.node.mjs",
 	"browser": "dist/index.js",
