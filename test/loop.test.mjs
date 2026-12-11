@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { SkeletonBuilder } from '../dist/index.node.mjs';
 import { test } from 'node:test';
 
-const { SkeletonBuilder } = createRequire(import.meta.url)('../dist/index.node.js');
 await SkeletonBuilder.init();
 
 // Inputs on which the module used to never return, saved by test/fuzz-loop.mjs.

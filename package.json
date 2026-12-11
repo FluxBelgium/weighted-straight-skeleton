@@ -2,9 +2,17 @@
 	"name": "weighted-straight-skeleton",
 	"version": "1.0.1",
 	"description": "Weighted straight skeleton algorithm",
-	"main": "dist/index.node.js",
+	"main": "dist/index.node.mjs",
 	"browser": "dist/index.js",
 	"types": "dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"browser": "./dist/index.js",
+			"node": "./dist/index.node.mjs",
+			"default": "./dist/index.js"
+		}
+	},
 	"files": [
 		"dist",
 		"README.md",

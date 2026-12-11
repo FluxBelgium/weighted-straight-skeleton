@@ -4,7 +4,6 @@
 // input is saved to test/fixtures/cgal-loop-<n>.json.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 
@@ -160,7 +159,7 @@ if (isMainThread) {
 	setTimeout(() => clearInterval(progress), seconds * 1000 + TIMEOUT_MS + 500);
 	process.on('exit', () => console.log(`done: ${calls} calls, ${found} timeouts`));
 } else {
-	const { SkeletonBuilder } = createRequire(import.meta.url)('../dist/index.node.js');
+	const { SkeletonBuilder } = await import('../dist/index.node.mjs');
 	await SkeletonBuilder.init();
 	const random = generator(workerData.seed);
 	for (;;) {
